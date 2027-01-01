@@ -14,6 +14,10 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
 
     private var webView: WKWebView!
     private var touchOverlay: TouchOverlayView!
+    private let hitsoundEngine = NativeHitsoundEngine()
+
+    private var pendingExportUrl: URL?
+    private var pendingExportHandle: FileHandle?
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
@@ -36,6 +40,12 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
         config.suppressesIncrementalRendering = false
 
         let ucc = WKUserContentController()
+        let verScript = WKUserScript(
+            source: "window.__pulseNativeShellVersion='1.3.0';",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        ucc.addUserScript(verScript)
         ucc.add(WeakScriptMessageHandler(self), name: "pulseNative")
         config.userContentController = ucc
 
@@ -122,7 +132,7 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
     }
 
     private func showShellMenuAlert(isFirstLaunch: Bool) {
-        let title = isFirstLaunch ? "配置 PULSE 网址" : "PULSE 原生壳设置"
+        let title = isFirstLaunch ? "配置 PULSE 网址" : "PULSE 原生壳 v1.3 设置"
         let msg = isFirstLaunch
             ? "请输入你的 PULSE GitHub Pages 网址（以后可在非游玩界面三指长按修改）："
             : "可修改 PULSE 网址或强制清缓存刷新（游玩期间三指长按不会触发）。"
@@ -168,11 +178,62 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    // MARK: - Native Chunked File Export (UIActivityViewController)
+    private func closePendingExport() {
+        if let fh = pendingExportHandle {
+            try? fh.close()
+            pendingExportHandle = nil
+        }
+    }
+
+    private func sanitizeFileName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let badChars = CharacterSet(charactersIn: "/:\\?%*|\"<>")
+        let cleaned = trimmed.components(separatedBy: badChars).joined(separator: "_")
+        return cleaned.isEmpty ? "PULSE_Export.bin" : cleaned
+    }
+
+    private func handleExportStart(fileName: String) {
+        closePendingExport()
+        let safeName = sanitizeFileName(fileName)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
+        try? FileManager.default.removeItem(at: url)
+        FileManager.default.createFile(atPath: url.path, contents: nil, attributes: nil)
+        if let fh = try? FileHandle(forWritingTo: url) {
+            pendingExportUrl = url
+            pendingExportHandle = fh
+        }
+    }
+
+    private func handleExportChunk(base64: String) {
+        guard let fh = pendingExportHandle,
+              let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else { return }
+        fh.write(data)
+    }
+
+    private func handleExportFinish() {
+        closePendingExport()
+        guard let url = pendingExportUrl else { return }
+        pendingExportUrl = nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let ac = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+            if let pop = ac.popoverPresentationController {
+                pop.sourceView = self.view
+                pop.sourceRect = CGRect(x: self.view.bounds.midX, y: self.view.bounds.midY, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            self.present(ac, animated: true)
+        }
+    }
+
     // MARK: - WKScriptMessageHandler (JS -> Native)
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "pulseNative", let body = message.body as? [String: Any] else { return }
         guard let type = body["type"] as? String else { return }
-        if type == "gameplayState" {
+
+        switch type {
+        case "gameplayState":
             let active = (body["active"] as? Bool) ?? false
             var rects: [CGRect] = []
             if let arr = body["passthroughRects"] as? [[String: Any]] {
@@ -188,16 +249,54 @@ final class MainViewController: UIViewController, WKScriptMessageHandler, WKNavi
             }
             touchOverlay.passthroughRects = rects
             touchOverlay.gameplayActive = active
+
+        case "keepAwake":
+            let enabled = (body["enabled"] as? Bool) ?? false
+            UIApplication.shared.isIdleTimerDisabled = enabled
+
+        case "initHitsounds":
+            let sr = (body["sampleRate"] as? NSNumber)?.doubleValue ?? 24000
+            let b64 = (body["pcmBase64"] as? String) ?? ""
+            let manifestRaw = (body["manifest"] as? [String: [NSNumber]]) ?? [:]
+            var manifest: [String: [Int]] = [:]
+            for (k, v) in manifestRaw {
+                manifest[k] = v.map { $0.intValue }
+            }
+            let ok = hitsoundEngine.loadSamples(sampleRate: sr, pcmBase64: b64, manifest: manifest)
+            webView.evaluateJavaScript("window.__pulseNativeAudioReady=\(ok ? "true" : "false");", completionHandler: nil)
+
+        case "playHit":
+            if let key = body["key"] as? String {
+                let gain = (body["gain"] as? NSNumber)?.floatValue ?? 1.0
+                hitsoundEngine.play(key: key, gain: gain)
+            }
+
+        case "exportStart":
+            let name = (body["fileName"] as? String) ?? "PULSE_Export.bin"
+            handleExportStart(fileName: name)
+
+        case "exportChunk":
+            if let b64 = body["base64"] as? String {
+                handleExportChunk(base64: b64)
+            }
+
+        case "exportFinish":
+            handleExportFinish()
+
+        default:
+            break
         }
     }
 
     // MARK: - WKNavigationDelegate
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         touchOverlay.gameplayActive = false
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         touchOverlay.gameplayActive = false
+        UIApplication.shared.isIdleTimerDisabled = false
         webView.reload()
     }
 

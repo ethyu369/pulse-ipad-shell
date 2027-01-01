@@ -17,18 +17,21 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>1.3.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>3</string>
   <key>LSRequiresIPhoneOS</key>
   <true/>
   <key>PULSEDefaultURL</key>
   <string>https://YOUR_USERNAME.github.io/YOUR_REPO/</string>
+  <key>UILaunchStoryboardName</key>
+  <string>LaunchScreen</string>
   <key>UILaunchScreen</key>
-  <dict>
-    <key>UIColorName</key>
-    <string></string>
-  </dict>
+  <dict/>
+  <key>UIBackgroundModes</key>
+  <array>
+    <string>audio</string>
+  </array>
   <key>UIRequiresFullScreen</key>
   <true/>
   <key>UIStatusBarHidden</key>
