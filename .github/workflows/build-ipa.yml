@@ -1,0 +1,58 @@
+name: Build PULSE iPad Unsigned IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      pulse_url:
+        description: "可选：直接写入你的 PULSE GitHub Pages 网址（留空则首次打开 App 时输入）"
+        required: false
+        default: ""
+
+jobs:
+  build-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inject PULSE URL if provided
+        if: ${{ github.event.inputs.pulse_url != '' }}
+        run: |
+          plutil -replace PULSEDefaultURL -string "${{ github.event.inputs.pulse_url }}" Sources/Info.plist
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+
+      - name: Build unsigned Release .app
+        run: |
+          xcodebuild \
+            -project PULSE.xcodeproj \
+            -scheme PULSE \
+            -configuration Release \
+            -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build \
+            SYMROOT="$PWD/build"
+
+      - name: Package .ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/Release-iphoneos/PULSE.app Payload/PULSE.app
+          zip -r -9 PULSE_iPad_Unsigned.ipa Payload
+          ls -lh PULSE_iPad_Unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PULSE_iPad_Unsigned_IPA
+          path: PULSE_iPad_Unsigned.ipa
+          retention-days: 30
